@@ -6,9 +6,9 @@
 #import <Foundation/NSString.h>
 #import <Foundation/NSValue.h>
 
-@class PCCChannelErrorReason, PCCDefault, PCCEvent, PCCEvents, PCCKotlinArray<T>, PCCKotlinEnum<E>, PCCKotlinEnumCompanion, PCCPhoenix, PCCPushErrorReason, PCCPushErrorReasonCompanion, PCCSocketErrorReason, PCCTopic, PCCTopics;
+@class PCCChannelErrorReason, PCCEvent, PCCKotlinArray<T>, PCCKotlinEnum<E>, PCCKotlinEnumCompanion, PCCPhoenix, PCCPushErrorReason, PCCSocketErrorReason, PCCTopic;
 
-@protocol PCCBackoffStrategy, PCCChannel, PCCChannelConfigurationBuilder, PCCChannelError, PCCKotlinComparable, PCCKotlinIterator, PCCPhoenixLogger, PCCPushConfigurationBuilder, PCCPushError, PCCSocket, PCCSocketConfiguration, PCCSocketConfigurationBuilder, PCCSocketError;
+@protocol PCCBackoffStrategy, PCCChannel, PCCChannelConfigurationBuilder, PCCChannelError, PCCKotlinComparable, PCCKotlinIterator, PCCPhoenixLogger, PCCPushConfigurationBuilder, PCCPushError, PCCSocket, PCCSocketConfigurationBuilder, PCCSocketError;
 
 NS_ASSUME_NONNULL_BEGIN
 #pragma clang diagnostic push
@@ -155,7 +155,8 @@ __attribute__((swift_name("Phoenix")))
 /**
  * Creates a new Phoenix Socket instance with the specified endpoint.
  *
- * @param endpoint The WebSocket endpoint to connect to.
+ * @param endpoint The WebSocket endpoint to connect to. Put secrets only in `params`, which the other overload sets.
+ * The socket logs the endpoint as it is, and does not cut its query out of errors.
  * @return A new Socket instance.
  */
 - (id<PCCSocket>)SocketEndpoint:(NSString *)endpoint __attribute__((swift_name("Socket(endpoint:)")));
@@ -163,22 +164,46 @@ __attribute__((swift_name("Phoenix")))
 /**
  * Creates a new Phoenix Socket instance with the specified endpoint and configuration.
  *
- * @param endpoint The WebSocket endpoint to connect to.
- * @param configuration A builder to configure the socket settings.
+ * @param endpoint The WebSocket endpoint to connect to. Put secrets only in [SocketConfigurationBuilder.params].
+ * The socket logs the endpoint as it is, and does not cut its query out of errors.
+ * @param configuration A builder to configure the socket settings. It runs on the caller's thread before this function returns.
  * @return A new Socket instance with the specified configuration.
  */
 - (id<PCCSocket>)SocketEndpoint:(NSString *)endpoint configuration:(void (^)(id<PCCSocketConfigurationBuilder>))configuration __attribute__((swift_name("Socket(endpoint:configuration:)")));
 @end
 
+
+/**
+ * Receives the library's log lines.
+ *
+ * Each socket calls [log] on the thread of its callbacks, one line at a time, in one order with the callbacks.
+ * It never calls [log] while it holds its internal lock. So [log] may call the library, and it may block briefly,
+ * but the later lines and callbacks of the socket wait for it.
+ *
+ * [log] must not throw. The library drops a line whose [log] throws.
+ *
+ * A line reaches [log] a little after the library logged it. The last lines before a process crash can be lost.
+ */
 __attribute__((swift_name("PhoenixLogger")))
 @protocol PCCPhoenixLogger
 @required
 - (void)logMessage:(NSString *)message __attribute__((swift_name("log(message:)")));
 @end
 
+
+/** Picks the delay before the next reconnect or rejoin attempt. */
 __attribute__((swift_name("BackoffStrategy")))
 @protocol PCCBackoffStrategy
 @required
+
+/**
+ * Returns the delay in milliseconds before the next attempt. [attempt] counts from 0.
+ *
+ * The library calls it outside its lock. The rejoin strategy is shared by every channel of a socket, so calls overlap.
+ * Make it depend only on [attempt]. Then it is thread-safe. The default strategy does this.
+ * It must return quickly and must not block.
+ * A throw counts as a delay of one second.
+ */
 - (int64_t)calculateDelayAttempt:(int32_t)attempt __attribute__((swift_name("calculateDelay(attempt:)")));
 @end
 
@@ -201,38 +226,52 @@ __attribute__((swift_name("ExponentialBackoffStrategy")))
  * A Channel represents a logical connection to a specific topic on the server. Clients can join a channel,
  * listen for messages (events) on that channel, and push messages to the server, which can then be broadcast
  * to other clients or processed by server-side code.
+ *
+ * The callbacks of a channel run one at a time together with the callbacks of its socket.
+ * They follow the rules of [com.glia.phoenix.channels.client.socket.Socket]: a callback may call any library function,
+ * must return, and must never wait for another callback of the same socket.
  */
 __attribute__((swift_name("Channel")))
 @protocol PCCChannel
 @required
 
 /**
- * Registers a callback to be invoked when the channel reaches the terminal CLOSED state.
+ * Registers a callback to be invoked when the channel closes.
  *
- * Fires for any terminal transition: server phx_close, successful leave, leave timeout,
- * socket closed, force close, or join rejection by the server.
+ * Fires for any of these causes:
+ * - [leave], when the server replies, when the leave times out, or at once when the server holds nothing to leave.
+ * - The socket loses its connection while the channel leaves, also by `Socket.disconnect()` or `Socket.reConnect()`.
+ * - A server `phx_close`.
+ * - A join rejection by the server when [ChannelConfigurationBuilder.rejoinOnJoinError] is `false`.
+ * - [join] with a payload that is not a JSON object, see [ChannelConfigurationBuilder.payload].
+ * - `Socket.channel()` with the same topic, which replaces this channel.
+ * - `Socket.dispose()`.
  *
- * CLOSED is terminal — once closed the channel cannot rejoin. It fires at most once per
- * channel lifecycle and is never followed by [addOnJoined]/onJoined. If the channel is
- * already CLOSED at registration time, the callback fires immediately with the cached close
+ * The close is final. A closed channel cannot join again, so the callback fires at most once
+ * and is never followed by [addOnJoined]/onJoined. If the channel is
+ * already closed at registration time, the callback is queued to run once with the cached close
  * payload.
  *
- * Transient socket disruptions with automatic recovery (e.g. an abnormal/1006 server close
+ * Transient socket disruptions with automatic recovery (e.g. a server close
  * or a dropped connection) do NOT close the channel and do NOT invoke this callback; they
  * surface via [addOnError]/onError only while the socket reconnects and the channel rejoins.
+ * `Socket.disconnect()` does not close the channel either. It waits and rejoins on the next connect.
  *
- * @param callback The callback to invoke on the terminal CLOSED transition.
+ * @param callback The callback to invoke when the channel closes.
  * @return A unique reference for [removeOnClose].
  */
 - (NSString *)addOnCloseCallback:(void (^)(NSString * _Nullable))callback __attribute__((swift_name("addOnClose(callback:)")));
 
 /**
  * Registers a callback to be invoked on any channel error:
- * join timeout, socket error, phx_error, duplicate join call, join rejection, leave timeout.
+ * join timeout, socket error, phx_error, duplicate join call, join rejection, leave timeout, a join payload that is not a JSON object.
  *
- * For terminal errors (join rejection, leave timeout) the channel also transitions to CLOSED,
- * so any callbacks registered via [addOnClose] will fire as well — this callback surfaces the
- * error reason, and [addOnClose] signals termination.
+ * A channel that keeps retrying its join reports the first join timeout only. The next one is reported
+ * after the channel has joined again.
+ *
+ * After a leave timeout, after `INVALID_PAYLOAD`, and after a join rejection when [ChannelConfigurationBuilder.rejoinOnJoinError]
+ * is `false`, the channel also closes, so the callbacks registered via [addOnClose] fire as well.
+ * This callback gives the error reason, and [addOnClose] signals the end.
  *
  * Does NOT replay past errors. Use [isErrored] to check current state instead.
  *
@@ -242,36 +281,40 @@ __attribute__((swift_name("Channel")))
 - (NSString *)addOnErrorCallback:(void (^)(id<PCCChannelError>))callback __attribute__((swift_name("addOnError(callback:)")));
 
 /**
- * Registers a callback to be invoked every time the channel transitions to JOINED,
+ * Registers a callback to be invoked every time the channel joins,
  * including automatic rejoins after socket reconnect or join timeout recovery.
  *
- * If the channel is currently JOINED at registration time, the callback fires immediately.
+ * If the channel is joined at registration time, the callback is queued to run once for that join.
  *
- * @param callback The callback to invoke on JOINED transitions.
+ * @param callback The callback to invoke each time the channel joins.
  * @return A unique reference for [removeOnJoined].
  */
 - (NSString *)addOnJoinedCallback:(void (^)(void))callback __attribute__((swift_name("addOnJoined(callback:)")));
 
 /**
  * Joins the channel, subscribing the client to the topic on the server.
- * implementation of [join] with [SocketConfiguration.responseTimeoutMs] timeout.
+ * It waits for the reply as long as [ChannelConfigurationBuilder.timeoutMs], which defaults to [SocketConfigurationBuilder.responseTimeoutMs].
  *
- * This call is allowed once per channel instance.
+ * Only the first call joins the channel. Every later call reports `DUPLICATE_JOIN_CALL` through [addOnError].
+ * So does a first call on a channel that already closed, for example after [leave] or `Socket.dispose()`,
+ * or because a new channel on the same topic replaced it.
  */
 - (void)join __attribute__((swift_name("join()")));
 
 /**
  * Joins the channel, subscribing the client to the topic on the server.
  *
- * @param timeoutMs The time in milliseconds to wait for the join to complete.
+ * @param timeoutMs The time in milliseconds to wait for the reply to each join attempt, also to every rejoin.
  *
- * This call is allowed once per channel instance.
+ * Only the first call joins the channel. Every later call reports `DUPLICATE_JOIN_CALL` through [addOnError].
+ * So does a first call on a channel that already closed, for example after [leave] or `Socket.dispose()`,
+ * or because a new channel on the same topic replaced it.
  */
 - (void)joinTimeoutMs:(int64_t)timeoutMs __attribute__((swift_name("join(timeoutMs:)")));
 
 /**
  * Leaves the channel, unsubscribing the client from the topic on the server.
- * implementation of [leave] with [SocketConfiguration.responseTimeoutMs] timeout.
+ * It waits for the reply as long as [ChannelConfigurationBuilder.timeoutMs], which defaults to [SocketConfigurationBuilder.responseTimeoutMs].
  *
  * Triggers registered [addOnClose] callbacks.
  */
@@ -279,6 +322,10 @@ __attribute__((swift_name("Channel")))
 
 /**
  * Leaves the channel, unsubscribing the client from the topic on the server.
+ * If `join()` was never called, if the channel waits to rejoin after an error ([isErrored]), or if its socket is not connected,
+ * the channel closes at once, because the server holds no channel for it.
+ * After this call the channel reports only its close to [addOnClose], a `LEAVE_TIMEOUT` error, push results,
+ * and `DUPLICATE_JOIN_CALL` for a later [join]. It drops server events. Callbacks queued before this call still run.
  *
  * @param timeoutMs The time in milliseconds to wait for the leave to complete.
  */
@@ -311,19 +358,22 @@ __attribute__((swift_name("Channel")))
 
 /**
  * Pushes a message to the server on this channel.
- * implementation of [push] with [SocketConfiguration.responseTimeoutMs] timeout.
+ * It waits for the reply as long as [ChannelConfigurationBuilder.timeoutMs], which defaults to [SocketConfigurationBuilder.responseTimeoutMs].
  *
  * @param event The event to push.
- * @param payloadJson The payload to send with the event.
+ * @param payloadJson The payload to send with the event, as the text of a JSON object nested at most 64 levels deep.
+ * Any other text fails the push with `INVALID_PAYLOAD`, and nothing is sent.
  */
 - (void)pushEvent:(PCCEvent *)event payloadJson:(NSString *)payloadJson __attribute__((swift_name("push(event:payloadJson:)")));
 
 /**
  * Pushes a message to the server on this channel.
+ * A push waits in a queue while the channel joins or the socket reconnects, and is sent once the channel is joined.
  *
  * @param event The event to push.
- * @param payloadJson The payload to send with the event.
- * @param builder The configuration builder for the push.
+ * @param payloadJson The payload to send with the event, as the text of a JSON object nested at most 64 levels deep.
+ * Any other text fails the push with `INVALID_PAYLOAD`, and nothing is sent.
+ * @param builder The configuration builder for the push. It runs on the caller's thread before the library takes its lock.
  */
 - (void)pushEvent:(PCCEvent *)event payloadJson:(NSString *)payloadJson builder:(void (^)(id<PCCPushConfigurationBuilder>))builder __attribute__((swift_name("push(event:payloadJson:builder:)")));
 
@@ -354,7 +404,7 @@ __attribute__((swift_name("Channel")))
 @property (readonly) BOOL isClosed __attribute__((swift_name("isClosed")));
 
 /**
- * Indicates whether the channel has encountered an error.
+ * Indicates whether the channel waits to rejoin, after a channel error, a lost socket, a join timeout or a rejected join.
  */
 @property (readonly) BOOL isErrored __attribute__((swift_name("isErrored")));
 
@@ -372,6 +422,10 @@ __attribute__((swift_name("Channel")))
  * Indicates whether the channel is currently in the process of leaving.
  */
 @property (readonly) BOOL isLeaving __attribute__((swift_name("isLeaving")));
+
+/**
+ * The join payload set with [ChannelConfigurationBuilder.payload], as JSON text, or null if none was set.
+ */
 @property (readonly) NSString * _Nullable payload __attribute__((swift_name("payload")));
 
 /**
@@ -389,52 +443,28 @@ __attribute__((swift_name("ChannelConfigurationBuilder")))
 @required
 
 /**
- * Sets the payload for joining channel.
+ * Sets the payload for joining the channel, as the text of a JSON object nested at most 64 levels deep.
+ * With any other text, `join()` reports `INVALID_PAYLOAD` through `onError` and closes the channel.
  */
 - (void)payloadPayload:(NSString *)payload __attribute__((swift_name("payload(payload:)")));
 
 /**
- * Sets whether a server-rejected join (a `phx_reply` with status `"error"`) should auto-rejoin
- * with backoff instead of terminating the channel.
+ * Sets whether the channel retries a join that the server rejects, a `phx_reply` with any status other than `"ok"`.
  *
- * Defaults to `true`, matching phoenix.js: a join error moves the channel to the errored state
- * and the iterative rejoin loop keeps retrying with backoff indefinitely. A later successful
- * join reply recovers the channel (transitions to joined and flushes queued pushes). Set to
- * `false` to restore terminal behaviour (the channel is closed and released, both `onError` and
- * `onClose` fire) for deterministic rejections such as "unauthorized"; call `leave()` to escape
- * the retry state while the default policy is in effect.
+ * Defaults to `true`, like phoenix.js. The channel then waits and joins again with the rejoin backoff, without a limit.
+ * A later successful join reply joins the channel and sends its buffered pushes. Call `leave()` to stop the retries.
+ *
+ * Set it to `false` for a rejection that a retry cannot fix, such as "unauthorized".
+ * The channel then closes, and both `onError` and `onClose` fire.
  */
 - (void)rejoinOnJoinErrorEnabled:(BOOL)enabled __attribute__((swift_name("rejoinOnJoinError(enabled:)")));
 
 /**
- * Sets the response timeout in milliseconds for join - `phx_join` and leave - `phx_leave` events.
+ * Sets the response timeout in milliseconds for join - `phx_join` and leave - `phx_leave` events,
+ * and the default timeout of pushes.
+ * If not set, the socket's [com.glia.phoenix.channels.client.socket.configuration.SocketConfigurationBuilder.responseTimeoutMs] is used.
  */
 - (void)timeoutMsTimeoutMs:(int64_t)timeoutMs __attribute__((swift_name("timeoutMs(timeoutMs:)")));
-@end
-
-__attribute__((objc_subclassing_restricted))
-__attribute__((swift_name("Default")))
-@interface PCCDefault : PCCBase
-+ (instancetype)alloc __attribute__((unavailable));
-+ (instancetype)allocWithZone:(struct _NSZone *)zone __attribute__((unavailable));
-+ (instancetype)default_ __attribute__((swift_name("init()")));
-@property (class, readonly, getter=shared) PCCDefault *shared __attribute__((swift_name("shared")));
-
-/**
- * Default values for the socket heartbeat interval.
- */
-@property (readonly) int64_t HEARTBEAT_INTERVAL __attribute__((swift_name("HEARTBEAT_INTERVAL")));
-
-/**
- * Default values for the socket response timeout.
- */
-@property (readonly) int64_t RESPONSE_TIMEOUT __attribute__((swift_name("RESPONSE_TIMEOUT")));
-
-/**
- * Default values for the socket VSN.
- */
-@property (readonly) NSString *VSN __attribute__((swift_name("VSN")));
-@property (readonly) NSString *WEBSOCKET_PATH __attribute__((swift_name("WEBSOCKET_PATH")));
 @end
 
 __attribute__((objc_subclassing_restricted))
@@ -449,21 +479,6 @@ __attribute__((swift_name("Event")))
 @end
 
 __attribute__((objc_subclassing_restricted))
-__attribute__((swift_name("Events")))
-@interface PCCEvents : PCCBase
-+ (instancetype)alloc __attribute__((unavailable));
-+ (instancetype)allocWithZone:(struct _NSZone *)zone __attribute__((unavailable));
-+ (instancetype)events __attribute__((swift_name("init()")));
-@property (class, readonly, getter=shared) PCCEvents *shared __attribute__((swift_name("shared")));
-@property (readonly) PCCEvent *close __attribute__((swift_name("close")));
-@property (readonly) PCCEvent *error __attribute__((swift_name("error")));
-@property (readonly) PCCEvent *heartbeat __attribute__((swift_name("heartbeat")));
-@property (readonly) PCCEvent *join __attribute__((swift_name("join")));
-@property (readonly) PCCEvent *leave __attribute__((swift_name("leave")));
-@property (readonly) PCCEvent *reply __attribute__((swift_name("reply")));
-@end
-
-__attribute__((objc_subclassing_restricted))
 __attribute__((swift_name("Topic")))
 @interface PCCTopic : PCCBase
 - (instancetype)initWithValue:(NSString *)value __attribute__((swift_name("init(value:)"))) __attribute__((objc_designated_initializer));
@@ -472,16 +487,6 @@ __attribute__((swift_name("Topic")))
 - (NSUInteger)hash __attribute__((swift_name("hash()")));
 - (NSString *)description __attribute__((swift_name("description()")));
 @property (readonly) NSString *value __attribute__((swift_name("value")));
-@end
-
-__attribute__((objc_subclassing_restricted))
-__attribute__((swift_name("Topics")))
-@interface PCCTopics : PCCBase
-+ (instancetype)alloc __attribute__((unavailable));
-+ (instancetype)allocWithZone:(struct _NSZone *)zone __attribute__((unavailable));
-+ (instancetype)topics __attribute__((swift_name("init()")));
-@property (class, readonly, getter=shared) PCCTopics *shared __attribute__((swift_name("shared")));
-@property (readonly) PCCTopic *phoenix __attribute__((swift_name("phoenix")));
 @end
 
 __attribute__((swift_name("ChannelError")))
@@ -521,6 +526,7 @@ __attribute__((swift_name("ChannelErrorReason")))
 @property (class, readonly) PCCChannelErrorReason *error __attribute__((swift_name("error")));
 @property (class, readonly) PCCChannelErrorReason *joinRejected __attribute__((swift_name("joinRejected")));
 @property (class, readonly) PCCChannelErrorReason *duplicateJoinCall __attribute__((swift_name("duplicateJoinCall")));
+@property (class, readonly) PCCChannelErrorReason *invalidPayload __attribute__((swift_name("invalidPayload")));
 + (PCCKotlinArray<PCCChannelErrorReason *> *)values __attribute__((swift_name("values()")));
 @property (class, readonly) NSArray<PCCChannelErrorReason *> *entries __attribute__((swift_name("entries")));
 @end
@@ -528,6 +534,9 @@ __attribute__((swift_name("ChannelErrorReason")))
 __attribute__((swift_name("PushError")))
 @protocol PCCPushError
 @required
+
+/** The reply of the server for [Reason.REPLY_ERROR], null for the other reasons. */
+@property (readonly) NSString * _Nullable payload __attribute__((swift_name("payload")));
 @property (readonly) PCCPushErrorReason *reason __attribute__((swift_name("reason")));
 @end
 
@@ -537,40 +546,53 @@ __attribute__((swift_name("PushErrorReason")))
 + (instancetype)alloc __attribute__((unavailable));
 + (instancetype)allocWithZone:(struct _NSZone *)zone __attribute__((unavailable));
 - (instancetype)initWithName:(NSString *)name ordinal:(int32_t)ordinal __attribute__((swift_name("init(name:ordinal:)"))) __attribute__((objc_designated_initializer)) __attribute__((unavailable));
-@property (class, readonly, getter=companion) PCCPushErrorReasonCompanion *companion __attribute__((swift_name("companion")));
 @property (class, readonly) PCCPushErrorReason *pushTimeout __attribute__((swift_name("pushTimeout")));
 @property (class, readonly) PCCPushErrorReason *channelClosed __attribute__((swift_name("channelClosed")));
 @property (class, readonly) PCCPushErrorReason *channelIsNotJoined __attribute__((swift_name("channelIsNotJoined")));
+@property (class, readonly) PCCPushErrorReason *socketError __attribute__((swift_name("socketError")));
+@property (class, readonly) PCCPushErrorReason *replyError __attribute__((swift_name("replyError")));
+@property (class, readonly) PCCPushErrorReason *invalidPayload __attribute__((swift_name("invalidPayload")));
 + (PCCKotlinArray<PCCPushErrorReason *> *)values __attribute__((swift_name("values()")));
 @property (class, readonly) NSArray<PCCPushErrorReason *> *entries __attribute__((swift_name("entries")));
-@end
-
-__attribute__((objc_subclassing_restricted))
-__attribute__((swift_name("PushErrorReason.Companion")))
-@interface PCCPushErrorReasonCompanion : PCCBase
-+ (instancetype)alloc __attribute__((unavailable));
-+ (instancetype)allocWithZone:(struct _NSZone *)zone __attribute__((unavailable));
-+ (instancetype)companion __attribute__((swift_name("init()")));
-@property (class, readonly, getter=shared) PCCPushErrorReasonCompanion *shared __attribute__((swift_name("shared")));
 @end
 
 __attribute__((swift_name("SocketError")))
 @protocol PCCSocketError
 @required
+
+/**
+ * The message of the exception that caused the error, or its stack trace if it has none. Null when no exception caused it,
+ * and for [Reason.PARAMS_UNAVAILABLE], also when the params threw.
+ * Engines such as Darwin may put the socket URL into it, so each params value of 4 or more characters is cut out, as it is and
+ * URL-encoded. A shorter value stays, and so does a value that the engine encodes another way or cuts in the middle.
+ */
 @property (readonly) NSString * _Nullable message __attribute__((swift_name("message")));
 @property (readonly) PCCSocketErrorReason *reason __attribute__((swift_name("reason")));
 @end
 
+
+/**
+ * Why a connect attempt or a connection failed. The socket retries after each, with the backoff of its reconnect strategy.
+ * The first attempt after `connect()` or `reConnect()` reports [FAILED_TO_CONNECT].
+ * Every later attempt reports [FAILED_TO_RECONNECT], also the first one after a lost connection.
+ */
 __attribute__((objc_subclassing_restricted))
 __attribute__((swift_name("SocketErrorReason")))
 @interface PCCSocketErrorReason : PCCKotlinEnum<PCCSocketErrorReason *>
 + (instancetype)alloc __attribute__((unavailable));
+
+/**
+ * Why a connect attempt or a connection failed. The socket retries after each, with the backoff of its reconnect strategy.
+ * The first attempt after `connect()` or `reConnect()` reports [FAILED_TO_CONNECT].
+ * Every later attempt reports [FAILED_TO_RECONNECT], also the first one after a lost connection.
+ */
 + (instancetype)allocWithZone:(struct _NSZone *)zone __attribute__((unavailable));
 - (instancetype)initWithName:(NSString *)name ordinal:(int32_t)ordinal __attribute__((swift_name("init(name:ordinal:)"))) __attribute__((objc_designated_initializer)) __attribute__((unavailable));
 @property (class, readonly) PCCSocketErrorReason *failedToConnect __attribute__((swift_name("failedToConnect")));
 @property (class, readonly) PCCSocketErrorReason *failedToReconnect __attribute__((swift_name("failedToReconnect")));
 @property (class, readonly) PCCSocketErrorReason *connectionDisrupted __attribute__((swift_name("connectionDisrupted")));
 @property (class, readonly) PCCSocketErrorReason *heartbeatTimeout __attribute__((swift_name("heartbeatTimeout")));
+@property (class, readonly) PCCSocketErrorReason *paramsUnavailable __attribute__((swift_name("paramsUnavailable")));
 + (PCCKotlinArray<PCCSocketErrorReason *> *)values __attribute__((swift_name("values()")));
 @property (class, readonly) NSArray<PCCSocketErrorReason *> *entries __attribute__((swift_name("entries")));
 @end
@@ -580,20 +602,21 @@ __attribute__((swift_name("PushConfigurationBuilder")))
 @required
 
 /**
- * Sets the callback to be called when the push fails
- * This callback will be called when the timeout happens
+ * Sets the callback to be called when the push fails: the server replies with status "error",
+ * it was made before `join()`, its payload is not a JSON object, it times out, the channel closes,
+ * or the socket loses the connection that carried it.
+ * Every push gets exactly one result, this callback or [onSuccess].
  */
 - (void)onErrorCallback:(void (^)(id<PCCPushError>))callback __attribute__((swift_name("onError(callback:)")));
 
 /**
- * Sets the callback to be called when the push is successful
+ * Sets the callback to be called when the server replies with any status except "error".
  */
 - (void)onSuccessCallback:(void (^)(void))callback __attribute__((swift_name("onSuccess(callback:)")));
 
 /**
- * Sets the timeout for the push
- * By default the Channels response timeout will be used set by
- * [com.glia.phoenix.channels.client.channel.ChannelBuilder.timeoutMs]
+ * Sets the timeout for the push.
+ * If not set, the channel's [com.glia.phoenix.channels.client.channel.ChannelConfigurationBuilder.timeoutMs] is used.
  */
 - (void)timeoutMsTimeout:(int64_t)timeout __attribute__((swift_name("timeoutMs(timeout:)")));
 @end
@@ -605,8 +628,17 @@ __attribute__((swift_name("PushConfigurationBuilder")))
  * This interface represents a connection to a Phoenix real-time server. It provides methods for:
  * - Establishing and closing the connection.
  * - Subscribing to connection lifecycle events (open, close, error).
- * - Creating channels for interacting with specific topics on the server.
- * - Sending and receiving messages over the established connection.
+ * - Creating channels, which join topics on the server and exchange their messages.
+ *
+ * The callbacks of a socket and of its channels run on a library dispatcher, one at a time, in the order of their events.
+ * A callback never runs on the stack of the call that caused it, and never while the library holds its lock.
+ * It may still run on another thread before that call returns. For example, [onClose] can run before [disconnect] returns.
+ *
+ * A callback may call any library function. It must return, and it must never wait for another callback of the same socket,
+ * such as a push result or [Channel.addOnJoined]. That one runs only after this one returns.
+ * A callback that never returns stops every later callback of the socket. The library never waits for a callback.
+ *
+ * The library and Ktor run on `Dispatchers.IO`. An app that blocks all threads of `Dispatchers.IO` stalls every socket.
  *
  * @see Channel
  * @see Topic
@@ -617,46 +649,75 @@ __attribute__((swift_name("Socket")))
 @required
 
 /**
- * Creates a new channel for the specified topic or retrieves an existing channel if one already exists.
+ * Creates a new channel for the specified topic. Like the overload with a builder,
+ * it first closes any existing channel on the same topic.
  *
  * @param topic The topic for the channel.
  */
 - (id<PCCChannel>)channelTopic:(PCCTopic *)topic __attribute__((swift_name("channel(topic:)")));
 
 /**
- * Creates a new channel for the specified topic or retrieves an existing channel if one already exists.
+ * Creates a new channel for the specified topic.
+ *
+ * The call is not idempotent. It first closes any existing channel on the same topic, and returns a new one.
+ * The old channel sends `phx_leave` if it was joining or joined and the socket is connected.
+ * Then it calls its [Channel.addOnClose] callbacks.
  *
  * @param topic The topic for the channel.
- * @param builder The builder for the channel.
+ * @param builder The builder for the channel. It runs on the caller's thread before the library takes its lock.
  */
 - (id<PCCChannel>)channelTopic:(PCCTopic *)topic builder:(void (^)(id<PCCChannelConfigurationBuilder>))builder __attribute__((swift_name("channel(topic:builder:)")));
 
 /**
- * Connects to the Phoenix server.
+ * Connects to the Phoenix server. It does nothing unless the socket is disconnected.
+ * After a failure the socket retries on its own, with the backoff of [SocketConfigurationBuilder.reconnectStrategy].
+ * To try at once instead, for example when the network returns, call [reConnect].
  *
- * This function will do the following based on the current state:
- * - If the socket is already connected or is in the process of connecting, it will return without doing anything.
- * - If the socket is disconnected, it will attempt to establish a new connection.
- * - If the socket is in the process of reconnecting, it will reset current re-connection timer and create a new session.
+ * The channels that the socket kept after [disconnect] rejoin when the connection opens.
+ * After [dispose] it does nothing.
  */
 - (void)connect __attribute__((swift_name("connect()")));
 
 /**
- * Disconnects from the Phoenix server.
+ * Closes the connection and stops connecting. The socket reports [onClose] once and stays disconnected
+ * until [connect] or [reConnect]. On a disconnected socket it does nothing.
+ *
+ * Like phoenix.js, the channels stay on the socket and rejoin when the next connection opens.
+ * A joined or joining channel reports one `SOCKET_ERROR`, and its pushes that wait for a reply fail with `SOCKET_ERROR`.
+ * Pushes not sent yet wait for the rejoin or their timeout. A channel that is still leaving closes.
+ *
+ * A disconnected socket keeps its channels and its HTTP client. Call [dispose] when the app drops the socket.
  */
 - (void)disconnect __attribute__((swift_name("disconnect()")));
 
 /**
+ * Ends the socket for good. It closes every channel, stops connecting without [onClose], and closes the HTTP client.
+ * The client closes only after the jobs that use it end: a running handshake, a WebSocket close, and a call of
+ * [SocketConfigurationBuilder.params] or [SocketConfigurationBuilder.reconnectStrategy] that is still running.
+ *
+ * It silences the socket. After it returns, no [onOpen], [onClose] or [onError] callback starts, also not one
+ * that was already queued. Called from another thread, at most one socket callback that the callback dispatcher
+ * already picked up can still run after it returns. Called from inside a callback, none can.
+ *
+ * The channels still report. They call their [Channel.addOnClose] callbacks,
+ * and their pending pushes fail with `CHANNEL_CLOSED`.
+ *
+ * After it, the socket ignores [connect], [reConnect], [disconnect], [dispose], [onOpen], [onClose] and [onError],
+ * and [channel] returns closed channels.
+ *
+ * An app must call it when it drops a socket. Otherwise the socket keeps its channels and its HTTP client.
+ */
+- (void)dispose __attribute__((swift_name("dispose()")));
+
+/**
  * Sets the connection close callback.
  *
- * This is the terminal close callback: it fires at most once per socket lifecycle and is
- * never followed by [onOpen]. It signals a definitive shutdown — either a client-initiated
- * [disconnect] or a clean server close (WebSocket code 1000 / NORMAL, e.g. an intentional
- * server-side disconnect after token revocation).
+ * It fires once each time the client stops the socket with [disconnect]. The socket then stays closed
+ * until the client calls [connect] or [reConnect]. Its channels wait. [dispose] fires no [onClose].
  *
- * Transient disruptions with automatic recovery — abnormal server closes (e.g. 1006/1011),
- * dropped connections, heartbeat timeouts — do NOT invoke this callback; they surface via
- * [onError] only while the socket reconnects in the background.
+ * Like phoenix.js, the socket reconnects after any close it did not start, whatever the
+ * WebSocket close code. Server closes, dropped connections and heartbeat timeouts do NOT
+ * invoke this callback. They surface via [onError] while the socket reconnects in the background.
  */
 - (void)onCloseCallback:(void (^)(void))callback __attribute__((swift_name("onClose(callback:)")));
 
@@ -671,50 +732,23 @@ __attribute__((swift_name("Socket")))
 - (void)onOpenCallback:(void (^)(void))callback __attribute__((swift_name("onOpen(callback:)")));
 
 /**
- * Reconnects to the Phoenix server.
- * * Calling this function will terminate all ongoing processes, preserve existing channels, and attempt to re-establish the connection to the server.
+ * Always starts a new connection attempt at once, with a fresh backoff.
+ * It abandons a running attempt, or drops the open connection. Call it on a real trigger,
+ * such as the network coming back, not in a loop.
+ *
+ * The channels keep their state and report no error. They rejoin once the new connection opens.
+ * There are two exceptions. If the new connection fails, the socket and the channels report the error
+ * as for any lost connection. A channel that is still leaving closes and calls its [Channel.addOnClose] callbacks.
+ * Pushes that wait for a reply fail with `SOCKET_ERROR`, because the new connection cannot carry their reply.
+ *
+ * After [dispose] it does nothing.
  */
 - (void)reConnect __attribute__((swift_name("reConnect()")));
-
-/**
- * Releases all the resources related to the [channel]
- * This function does not sent the `leave` signal to the server, it only releases the resources.
- * To leave the channel explicitly call the [Channel.leave] function.
- * @param channel The channel to release
- */
-- (void)releaseChannelChannel:(id<PCCChannel>)channel __attribute__((swift_name("releaseChannel(channel:)")));
-
-/**
- * Removes all callbacks from the socket.
- */
-- (void)removeCallbacks __attribute__((swift_name("removeCallbacks()")));
-
-/**
- * Current configuration used by the socket.
- */
-@property (readonly) id<PCCSocketConfiguration> configuration __attribute__((swift_name("configuration")));
 
 /**
  * Indicates whether the socket is currently connected to the server.
  */
 @property (readonly) BOOL isConnected __attribute__((swift_name("isConnected")));
-@end
-
-
-/**
- * Configuration for the Phoenix client.
- */
-__attribute__((swift_name("SocketConfiguration")))
-@protocol PCCSocketConfiguration
-@required
-@property (readonly) NSString *endpoint __attribute__((swift_name("endpoint")));
-@property (readonly) int64_t heartBeatIntervalMs __attribute__((swift_name("heartBeatIntervalMs")));
-@property (readonly) id<PCCPhoenixLogger> _Nullable logger __attribute__((swift_name("logger")));
-@property (readonly) NSDictionary<NSString *, NSString *> *(^params)(void) __attribute__((swift_name("params")));
-@property (readonly) id<PCCBackoffStrategy> reconnectStrategy __attribute__((swift_name("reconnectStrategy")));
-@property (readonly) id<PCCBackoffStrategy> rejoinStrategy __attribute__((swift_name("rejoinStrategy")));
-@property (readonly) int64_t responseTimeoutMs __attribute__((swift_name("responseTimeoutMs")));
-@property (readonly) NSString *vsn __attribute__((swift_name("vsn")));
 @end
 
 
@@ -727,7 +761,8 @@ __attribute__((swift_name("SocketConfigurationBuilder")))
 
 /**
  * Sets the heartbeat interval for the client.
- * If not set the [Default.HEARTBEAT_INTERVAL] will be used.
+ * If not set, 30 000 is used.
+ * When a heartbeat has no reply by the next heartbeat, the socket drops the connection and reconnects.
  */
 - (void)heartBeatIntervalMsHeartBeatIntervalMs:(int64_t)heartBeatIntervalMs __attribute__((swift_name("heartBeatIntervalMs(heartBeatIntervalMs:)")));
 
@@ -739,8 +774,19 @@ __attribute__((swift_name("SocketConfigurationBuilder")))
 /**
  * Sets the params for the client.
  * If not set an empty map will be used.
+ *
+ * The socket calls [params] once per connect attempt, on a `Dispatchers.IO` thread, outside the library's lock.
+ * When it returns null or throws, the attempt fails with [com.glia.phoenix.channels.client.error.SocketError.Reason.PARAMS_UNAVAILABLE]
+ * without a network call, and the socket tries again after its backoff.
+ *
+ * It may block, for example to fetch an auth ticket, but it must return in bounded time. So give its network call a timeout.
+ * Calls can overlap. After [com.glia.phoenix.channels.client.socket.Socket.reConnect], or `disconnect()` then `connect()`,
+ * a new attempt does not wait for a call that still runs. A call that never returns blocks every later attempt until then.
+ * It must not call `reConnect()`.
+ * `reConnect()` starts a new attempt that calls [params] again at once, so the socket would loop and never connect.
+ * [com.glia.phoenix.channels.client.socket.Socket.dispose] closes the HTTP client only after a running call returns.
  */
-- (void)paramsParams:(NSDictionary<NSString *, NSString *> *(^)(void))params __attribute__((swift_name("params(params:)")));
+- (void)paramsParams:(NSDictionary<NSString *, NSString *> * _Nullable (^)(void))params __attribute__((swift_name("params(params:)")));
 
 /**
  * Sets the reconnect strategy for the client.
@@ -755,14 +801,15 @@ __attribute__((swift_name("SocketConfigurationBuilder")))
 - (void)rejoinStrategyBackoffStrategy:(id<PCCBackoffStrategy>)backoffStrategy __attribute__((swift_name("rejoinStrategy(backoffStrategy:)")));
 
 /**
- * Sets the response timeout for the client.
- * If not set the [Default.RESPONSE_TIMEOUT] will be used.
+ * Sets the default timeout in milliseconds for joins, leaves and pushes.
+ * A channel can set its own with [com.glia.phoenix.channels.client.channel.ChannelConfigurationBuilder.timeoutMs].
+ * If not set, 10 000 is used.
  */
 - (void)responseTimeoutMsResponseTimeoutMs:(int64_t)responseTimeoutMs __attribute__((swift_name("responseTimeoutMs(responseTimeoutMs:)")));
 
 /**
- * Sets the VSN for the client.
- * If not set the [Default.VSN] will be used.
+ * Sets the protocol version that the socket sends as the `vsn` query parameter.
+ * If not set, `"2.0.0"` is used.
  */
 - (void)vsnVsn:(NSString *)vsn __attribute__((swift_name("vsn(vsn:)")));
 @end
