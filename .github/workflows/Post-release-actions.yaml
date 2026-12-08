@@ -19,7 +19,8 @@ env:
 jobs:
   build-metadata:
     name: Download asset and compute sha256
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
     permissions:
       contents: read
     outputs:
@@ -71,7 +72,8 @@ jobs:
   create-prs:
     name: Create update PRs in target repos
     needs: build-metadata
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
     # Cross-repo work uses the GitHub App token; GITHUB_TOKEN needs no extra scopes.
     permissions:
       contents: read
@@ -125,15 +127,15 @@ jobs:
 
       - name: Generate token
         id: generate_token
-        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1.12.0
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
-          app-id: ${{ secrets.APP_ID }}
-          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          app-id: ${{ secrets.MOBILE_PR_BOT_APP_ID }}
+          private-key: ${{ secrets.MOBILE_PR_BOT_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: ${{ steps.parse_repo.outputs.repo_name }}
 
       - name: Checkout target repo
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3  # v6
         with:
           repository: ${{ matrix.repo }}
           ref: ${{ matrix.base_branch }}

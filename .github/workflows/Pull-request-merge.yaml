@@ -17,7 +17,8 @@ concurrency:
 jobs:
     create_tag_and_release:
         name: Create tag and release after merge
-        runs-on: macos-15
+        runs-on: ubuntu-26.04
+        timeout-minutes: 10
         permissions:
             contents: write # create tag and GitHub release
             actions: write # dispatch Post-release-actions.yaml
@@ -36,7 +37,7 @@ jobs:
                   echo "version=$version" >> "$GITHUB_OUTPUT"
 
             - name: Checkout repository (merge commit)
-              uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+              uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3  # v6
               with:
                   fetch-depth: 0
 
