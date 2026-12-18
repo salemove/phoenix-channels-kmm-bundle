@@ -38,6 +38,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
+          persist-credentials: false
           fetch-depth: 0
           ref: ${{ github.ref }}
 
@@ -57,13 +58,10 @@ jobs:
           HEAD: "Release/${{ steps.version.outputs.version }}"
           TITLE: "Release/${{ steps.version.outputs.version }}"
           BASE: master
+          CHANGELOG: ${{ steps.commit.outputs.changelog }}
         run: |
           set -euo pipefail
-          BODY=$(cat <<'EOF'
-          ## What's Changed:
-          ${{ steps.commit.outputs.changelog }}
-          EOF
-          )
+          BODY=$(printf '%s\n%s\n' "## What's Changed:" "$CHANGELOG")
 
           # Check if a PR already exists
           existing_pr_number=$(gh pr list --base "$BASE" --head "$HEAD" --state open --json number --jq '.[0].number' || true)

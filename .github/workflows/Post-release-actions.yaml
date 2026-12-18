@@ -28,9 +28,12 @@ jobs:
     steps:
       - name: Prepare metadata
         id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
           set -euo pipefail
-          echo "tag=${{ inputs.version || github.event.release.tag_name }}" >> "$GITHUB_OUTPUT"
+          echo "tag=${INPUT_VERSION:-$RELEASE_TAG}" >> "$GITHUB_OUTPUT"
           echo "asset_name=PhoenixChannelsClient.xcframework.zip" >> "$GITHUB_OUTPUT"
 
       - name: Download release asset
@@ -141,9 +144,10 @@ jobs:
 
       - name: Create update branch
         id: branch
+        env:
+          VERSION: ${{ needs.build-metadata.outputs.version }}
         run: |
           set -euo pipefail
-          VERSION='${{ needs.build-metadata.outputs.version }}'
           BRANCH="chore/phoenix-channels-client-${VERSION}"
           git checkout -b "$BRANCH"
           echo "name=$BRANCH" >> "$GITHUB_OUTPUT"
@@ -198,6 +202,7 @@ jobs:
         id: commit
         env:
           BRANCH: ${{ steps.branch.outputs.name }}
+          COMMIT_MESSAGE: ${{ matrix.commit_message }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -208,7 +213,7 @@ jobs:
             echo "skip_pr=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          git commit -m "${{ matrix.commit_message }}"
+          git commit -m "$COMMIT_MESSAGE"
           # The chore/phoenix-channels-client-<version> branch is owned by this automation, so a stale copy from an earlier run is safe to overwrite.
           # Fetch it first: the shallow checkout has no remote-tracking ref for it, and
           # --force-with-lease rejects the push as "stale info" without one.
